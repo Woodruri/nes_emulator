@@ -266,6 +266,26 @@ impl CPU {
             0x9a => self.stack_pointer = self.register_x, //TXS, the only transfer that doesn't touch flags
             0x98 => self.tya(),
 
+            //========================= UNOFFICIAL ===================================
+            //not documented by MOS, but they behave consistently on real hardware and nestest checks them
+
+            //NOPs: implied, immediate, zero page (,X) and absolute (,X). the operand is skipped
+            0x1a | 0x3a | 0x5a | 0x7a | 0xda | 0xfa => {}
+            0x80 | 0x82 | 0x89 | 0xc2 | 0xe2 => {}
+            0x04 | 0x44 | 0x64 | 0x14 | 0x34 | 0x54 | 0x74 | 0xd4 | 0xf4 => {}
+            0x0c | 0x1c | 0x3c | 0x5c | 0x7c | 0xdc | 0xfc => {}
+
+            0xa7 | 0xb7 | 0xaf | 0xbf | 0xa3 | 0xb3 => self.lax(mode),
+            0x87 | 0x97 | 0x8f | 0x83 => self.sax(mode),
+            0xeb => self.sbc(mode), //same as 0xe9
+
+            0xc7 | 0xd7 | 0xcf | 0xdf | 0xdb | 0xc3 | 0xd3 => self.dcp(mode),
+            0xe7 | 0xf7 | 0xef | 0xff | 0xfb | 0xe3 | 0xf3 => self.isb(mode),
+            0x07 | 0x17 | 0x0f | 0x1f | 0x1b | 0x03 | 0x13 => self.slo(mode),
+            0x27 | 0x37 | 0x2f | 0x3f | 0x3b | 0x23 | 0x33 => self.rla(mode),
+            0x47 | 0x57 | 0x4f | 0x5f | 0x5b | 0x43 | 0x53 => self.sre(mode),
+            0x67 | 0x77 | 0x6f | 0x7f | 0x7b | 0x63 | 0x73 => self.rra(mode),
+
             //in the table but not handled above
             _ => todo!("opcode {:#04x} ({}) is not implemented", code, opcode.mnemonic),
         }
@@ -564,6 +584,77 @@ impl CPU {
     fn rti(&mut self) {
         self.plp();
         self.program_counter = self.stack_pop_u16();
+    }
+
+    //---------------- unofficial ops ----------------
+    //most of these are two official instructions fused together:
+    //a read-modify-write on memory followed by an operation on A with the result
+
+    //LDA + LDX in one
+    fn lax(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        let value = self.mem_read(addr);
+        self.register_a = value;
+        self.register_x = value;
+        self.update_zero_and_negative_flags(value);
+    }
+
+    //stores A & X, no flags touched
+    fn sax(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        self.mem_write(addr, self.register_a & self.register_x);
+    }
+
+    //DEC then CMP
+    fn dcp(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        let data = self.mem_read(addr).wrapping_sub(1);
+        self.mem_write(addr, data);
+        self.set_flag(CARRY_FLAG, self.register_a >= data);
+        self.update_zero_and_negative_flags(self.register_a.wrapping_sub(data));
+    }
+
+    //INC then SBC (also known as ISC)
+    fn isb(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        let data = self.mem_read(addr).wrapping_add(1);
+        self.mem_write(addr, data);
+        self.add_to_register_a(!data);
+    }
+
+    //ASL then ORA
+    fn slo(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        let result = self.asl_value(self.mem_read(addr));
+        self.mem_write(addr, result);
+        self.register_a |= result;
+        self.update_zero_and_negative_flags(self.register_a);
+    }
+
+    //ROL then AND
+    fn rla(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        let result = self.rol_value(self.mem_read(addr));
+        self.mem_write(addr, result);
+        self.register_a &= result;
+        self.update_zero_and_negative_flags(self.register_a);
+    }
+
+    //LSR then EOR
+    fn sre(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        let result = self.lsr_value(self.mem_read(addr));
+        self.mem_write(addr, result);
+        self.register_a ^= result;
+        self.update_zero_and_negative_flags(self.register_a);
+    }
+
+    //ROR then ADC. the carry that ROR shifts out feeds straight into the add
+    fn rra(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        let result = self.ror_value(self.mem_read(addr));
+        self.mem_write(addr, result);
+        self.add_to_register_a(result);
     }
 
     //---------------- stack ops ----------------
