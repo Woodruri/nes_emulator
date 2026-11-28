@@ -165,7 +165,16 @@ impl CPU {
             0xea => {}
 
             //========================= ARITHMETIC ===================================
+            0x69 | 0x65 | 0x75 | 0x6d | 0x7d | 0x79 | 0x61 | 0x71 => self.adc(mode),
+            0xe9 | 0xe5 | 0xf5 | 0xed | 0xfd | 0xf9 | 0xe1 | 0xf1 => self.sbc(mode),
+
+            0xc6 | 0xd6 | 0xce | 0xde => self.dec(mode),
+            0xca => self.dex(),
+            0x88 => self.dey(),
+
+            0xe6 | 0xf6 | 0xee | 0xfe => self.inc(mode),
             0xe8 => self.inx(),
+            0xc8 => self.iny(),
 
             //========================= STORES & LOADS ===================================
             0xa9 | 0xa5 | 0xb5 | 0xad | 0xbd | 0xb9 | 0xa1 | 0xb1 => self.lda(mode),
@@ -280,9 +289,66 @@ impl CPU {
 
     //---------------- arithmetic ----------------
 
+    fn adc(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        let data = self.mem_read(addr);
+        self.add_to_register_a(data);
+    }
+
+    //A - M - (1 - C) is the same as A + !M + C, which is how the hardware does it
+    fn sbc(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        let data = self.mem_read(addr);
+        self.add_to_register_a(!data);
+    }
+
+    fn add_to_register_a(&mut self, data: u8) {
+        let carry_in = self.flag(CARRY_FLAG) as u16;
+        let sum = self.register_a as u16 + data as u16 + carry_in;
+        let result = sum as u8;
+
+        self.set_flag(CARRY_FLAG, sum > 0xFF);
+
+        //overflow: both inputs had the same sign, but the result's sign is different
+        let overflow = (self.register_a ^ result) & (data ^ result) & 0x80 != 0;
+        self.set_flag(OVERFLOW_FLAG, overflow);
+
+        self.register_a = result;
+        self.update_zero_and_negative_flags(self.register_a);
+    }
+
+    fn inc(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        let data = self.mem_read(addr).wrapping_add(1);
+        self.mem_write(addr, data);
+        self.update_zero_and_negative_flags(data);
+    }
+
+    fn dec(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        let data = self.mem_read(addr).wrapping_sub(1);
+        self.mem_write(addr, data);
+        self.update_zero_and_negative_flags(data);
+    }
+
     fn inx(&mut self) {
         self.register_x = self.register_x.wrapping_add(1);
         self.update_zero_and_negative_flags(self.register_x);
+    }
+
+    fn iny(&mut self) {
+        self.register_y = self.register_y.wrapping_add(1);
+        self.update_zero_and_negative_flags(self.register_y);
+    }
+
+    fn dex(&mut self) {
+        self.register_x = self.register_x.wrapping_sub(1);
+        self.update_zero_and_negative_flags(self.register_x);
+    }
+
+    fn dey(&mut self) {
+        self.register_y = self.register_y.wrapping_sub(1);
+        self.update_zero_and_negative_flags(self.register_y);
     }
 
     //---------------- stack ops ----------------
@@ -497,6 +563,38 @@ mod test {
         //LDY #$03, LDA ($10),Y
         cpu.load_and_read(vec![0xa0, 0x03, 0xb1, 0x10, 0x00]);
         assert_eq!(cpu.register_a, 0x77);
+    }
+
+    #[test]
+    fn test_adc_carry_and_overflow() {
+        let mut cpu = CPU::new();
+        //0x50 + 0x50 = 0xA0: positive + positive = negative -> overflow, no carry
+        cpu.load_and_read(vec![0xa9, 0x50, 0x69, 0x50, 0x00]);
+        assert_eq!(cpu.register_a, 0xa0);
+        assert!(cpu.status & OVERFLOW_FLAG != 0);
+        assert!(cpu.status & CARRY_FLAG == 0);
+
+        //0xFF + 0x02 = 0x101 -> carry, result 0x01, no overflow
+        let mut cpu = CPU::new();
+        cpu.load_and_read(vec![0xa9, 0xff, 0x69, 0x02, 0x00]);
+        assert_eq!(cpu.register_a, 0x01);
+        assert!(cpu.status & CARRY_FLAG != 0);
+        assert!(cpu.status & OVERFLOW_FLAG == 0);
+    }
+
+    #[test]
+    fn test_sbc() {
+        let mut cpu = CPU::new();
+        //SEC, LDA #$10, SBC #$03 -> 0x0D, carry stays set (no borrow)
+        cpu.load_and_read(vec![0x38, 0xa9, 0x10, 0xe9, 0x03, 0x00]);
+        assert_eq!(cpu.register_a, 0x0d);
+        assert!(cpu.status & CARRY_FLAG != 0);
+
+        //SEC, LDA #$03, SBC #$10 -> 0xF3, carry clear (borrow)
+        let mut cpu = CPU::new();
+        cpu.load_and_read(vec![0x38, 0xa9, 0x03, 0xe9, 0x10, 0x00]);
+        assert_eq!(cpu.register_a, 0xf3);
+        assert!(cpu.status & CARRY_FLAG == 0);
     }
 
     #[test]
