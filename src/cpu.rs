@@ -1,27 +1,35 @@
 /* 6502 has the following flags, each one bit:
 Bit 0: Carry flag: set if last instruction caused overflow from bit 7 or underflow from bit 0
 Bit 1:Zero flag: set if result of last op was 0
-Bit 2:Interrupt disable: set if SEI (set interrupt disable instruction). While set, will ignore 
+Bit 2:Interrupt disable: set if SEI (set interrupt disable instruction). While set, will ignore
     interrupts until CLI instruction is called
 Bit 3:Decimal mode: set with SED (Set decimal flag) and disabled with CLD (Clear decimal flag) instructions
-    while set, processor uses Binary Coded Decimal arithmatic during add or sub 
-Bit 4:Break Command: Set when BRK instruction called and interrupt generated to process it
+    while set, processor uses Binary Coded Decimal arithmatic during add or sub.
+    The NES's CPU has BCD disabled in hardware, so the flag can be set but does nothing.
+Bit 4:Break Command: Set when BRK instruction called and interrupt generated to process it.
+    It doesn't really live in the register, it only appears in copies of status pushed to the stack.
 Bit 5: Always set 1, unused
 Bit 6:Overflow flag: set if during arithmetic op, invalid 2s complement is returned
 Bit 7:Negative flag: set if result of last op had a 7th bit set to 1 */
+
+use crate::opcodes;
 
 const CARRY_FLAG:u8 = 0b0000_0001;
 const ZERO_FLAG:u8 = 0b0000_0010;
 const INTERRUPT_DISABLE:u8 = 0b0000_0100;
 const DECIMAL_MODE:u8 = 0b0000_1000;
 const BREAK_COMMAND:u8 = 0b0001_0000;
-// const UNUSED_FLAG:u8 = 0b0010_0000; //don't use this, it's there for accuracy
+const UNUSED_FLAG:u8 = 0b0010_0000; //always reads as 1 on real hardware
 const OVERFLOW_FLAG:u8 = 0b0100_0000;
 const NEGATIVE_FLAG:u8 = 0b1000_0000;
 
 const PROGRAM_COUNTER_READ_LOCATION:u16 = 0xFFFC;
 
-#[derive(Debug)]
+//the stack lives in page 1 (0x0100 - 0x01FF) and grows downward
+const STACK:u16 = 0x0100;
+const STACK_RESET:u8 = 0xFD;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 #[allow(non_camel_case_types)]
 pub enum AddressingMode {
     Immediate,
@@ -42,26 +50,27 @@ pub struct CPU {
     pub register_y: u8,
     pub status: u8,
     pub program_counter: u16,
+    pub stack_pointer: u8,
     memory: [u8; 0x10000],
 }
 
 //for little endian architecutre of NES :(
-trait Mem {
+pub trait Mem {
     fn mem_read(&self, addr: u16) -> u8;
 
     fn mem_write(&mut self, addr: u16, data: u8);
 
     fn mem_read_u16(&self, pos: u16) -> u16 {
         let lo = self.mem_read(pos) as u16;
-        let hi = self.mem_read(pos + 1) as u16;
-        (hi << 8) | (lo as u16)
+        let hi = self.mem_read(pos.wrapping_add(1)) as u16;
+        (hi << 8) | lo
     }
 
     fn mem_write_u16(&mut self, pos: u16, data: u16) {
         let hi = (data >> 8) as u8;
         let lo = (data & 0xFF) as u8;
         self.mem_write(pos, lo);
-        self.mem_write(pos + 1, hi);
+        self.mem_write(pos.wrapping_add(1), hi);
     }
 }
 
@@ -82,8 +91,9 @@ impl CPU {
             register_a: 0,
             register_x: 0,
             register_y: 0,
-            status: 0,
+            status: INTERRUPT_DISABLE | UNUSED_FLAG,
             program_counter: 0,
+            stack_pointer: STACK_RESET,
             memory: [0 ; 0x10000],
         }
     }
@@ -97,7 +107,9 @@ impl CPU {
         self.register_a = 0;
         self.register_x = 0;
         self.register_y = 0;
-        self.status = 0;
+        self.stack_pointer = STACK_RESET;
+        //power-up state: interrupts disabled, unused bit set
+        self.status = INTERRUPT_DISABLE | UNUSED_FLAG;
 
         //NES is defined to read the PC from 0xFFFC on reset
         self.program_counter = self.mem_read_u16(PROGRAM_COUNTER_READ_LOCATION);
@@ -114,40 +126,61 @@ impl CPU {
         self.run();
     }
 
-    //main loop
     pub fn run(&mut self) {
+        self.run_with_callback(|_| {});
+    }
 
+    //main loop. callback runs before every instruction (used for tracing, input, rendering)
+    pub fn run_with_callback<F>(&mut self, mut callback: F)
+    where
+        F: FnMut(&mut CPU),
+    {
         loop {
-            let opscode =  self.mem_read(self.program_counter);
-            self.program_counter += 1;
-
-            match opscode {
-
-                //reset/BRK
-                00 => return,
-
-                //LDA, Load accumulator
-                //immediate
-                0xA9 => {
-                    self.lda(&AddressingMode::Immediate);
-                    self.program_counter += 1;
-                }
-                //zero page
-                0xA5 => {
-                    self.lda(&AddressingMode::ZeroPage);
-                    self.program_counter += 1;
-                }
-
-                //TAX, transfer accumulator to X, implied
-                0xAA => self.tax(),
-
-                //INX, increment register x, implied
-                0xE8 => self.inx(),
-
-                //default
-                _ => todo!("How did you get here?")
+            callback(self);
+            if !self.step() {
+                return;
             }
         }
+    }
+
+    //executes a single instruction.
+    //returns false if it was BRK, which stops the emulator for now
+    pub fn step(&mut self) -> bool {
+        let code = self.mem_read(self.program_counter);
+        let opcode = opcodes::OPCODES_MAP.get(&code).unwrap_or_else(|| {
+            panic!("unknown opcode {:#04x} at {:#06x}", code, self.program_counter)
+        });
+        self.program_counter = self.program_counter.wrapping_add(1);
+        let mode = &opcode.mode;
+
+        //PC now points at the first operand byte (if any).
+        //instructions that set the PC themselves return early to skip the
+        //automatic advance at the bottom
+        match code {
+
+            //BRK: stops the emulator for now. Real interrupt handling comes with the PPU/NMI work
+            0x00 => return false,
+
+            //NOP
+            0xea => {}
+
+            //========================= ARITHMETIC ===================================
+            0xe8 => self.inx(),
+
+            //========================= STORES & LOADS ===================================
+            0xa9 | 0xa5 | 0xb5 | 0xad | 0xbd | 0xb9 | 0xa1 | 0xb1 => self.lda(mode),
+
+            //========================= TRANSFERS ===================================
+            0xaa => self.tax(),
+
+            //in the table but not handled above
+            _ => todo!("opcode {:#04x} ({}) is not implemented", code, opcode.mnemonic),
+        }
+
+        //skip past the operand bytes
+        self.program_counter = self.program_counter.wrapping_add((opcode.len - 1) as u16);
+
+        true
     }
 
 
@@ -155,7 +188,8 @@ impl CPU {
     op codes ================================================
     */
 
-    //0xA9
+    //---------------- loads & stores ----------------
+
     fn lda(&mut self, mode: &AddressingMode) {
         let addr = self.get_operand_address(mode);
         let value = self.mem_read(addr);
@@ -164,13 +198,15 @@ impl CPU {
         self.update_zero_and_negative_flags(self.register_a);
     }
 
-    //0xAA
+    //---------------- transfers ----------------
+
     fn tax(&mut self) {
         self.register_x = self.register_a;
         self.update_zero_and_negative_flags(self.register_x);
     }
 
-    //0xE8
+    //---------------- arithmetic ----------------
+
     fn inx(&mut self) {
         self.register_x = self.register_x.wrapping_add(1);
         self.update_zero_and_negative_flags(self.register_x);
@@ -182,51 +218,54 @@ impl CPU {
     */
 
     fn get_operand_address(&self, mode: &AddressingMode) -> u16 {
+        self.get_absolute_address(mode, self.program_counter)
+    }
+
+    //resolves the address an instruction operates on, given where its operand bytes start.
+    //public so the tracer can resolve addresses before the instruction runs
+    pub fn get_absolute_address(&self, mode: &AddressingMode, addr: u16) -> u16 {
 
         match mode {
 
-            AddressingMode::Immediate => self.program_counter,
+            AddressingMode::Immediate => addr,
 
             //only zero page (first 256 locations)
-            AddressingMode::ZeroPage => self.mem_read(self.program_counter) as u16,
+            AddressingMode::ZeroPage => self.mem_read(addr) as u16,
 
-            //full memory space (4 bytes)
-            AddressingMode::Absolute => self.mem_read_u16(self.program_counter),
+            //full memory space (2 byte address)
+            AddressingMode::Absolute => self.mem_read_u16(addr),
 
+            //zero page + register, wraps around inside the zero page
             AddressingMode::ZeroPage_X => {
-                let pos = self.mem_read(self.program_counter);
-                let addr = pos.wrapping_add(self.register_x) as u16;
-                addr
+                let pos = self.mem_read(addr);
+                pos.wrapping_add(self.register_x) as u16
             }
             AddressingMode::ZeroPage_Y => {
-                let pos = self.mem_read(self.program_counter);
-                let addr = pos.wrapping_add(self.register_y) as u16;
-                addr
+                let pos = self.mem_read(addr);
+                pos.wrapping_add(self.register_y) as u16
             }
             //same as zeropage, except full range
             AddressingMode::Absolute_X => {
-                let base = self.mem_read_u16(self.program_counter);
-                let addr = base.wrapping_add(self.register_x as u16);
-                addr
+                let base = self.mem_read_u16(addr);
+                base.wrapping_add(self.register_x as u16)
             }
             AddressingMode::Absolute_Y => {
-                let base = self.mem_read_u16(self.program_counter);
-                let addr = base.wrapping_add(self.register_y as u16);
-                addr
+                let base = self.mem_read_u16(addr);
+                base.wrapping_add(self.register_y as u16)
             }
 
-            //dereferences from base location + 
+            //adds X to the zero page operand, then reads the 2 byte address stored there
             AddressingMode::Indirect_X => {
-                let base = self.mem_read_u16(self.program_counter);
+                let base = self.mem_read(addr);
 
-                let ptr: u8 = (base as u8).wrapping_add(self.register_x);
+                let ptr: u8 = base.wrapping_add(self.register_x);
                 let lo = self.mem_read(ptr as u16);
-                let hi = self.mem_read((ptr.wrapping_add(1)) as u16);
+                let hi = self.mem_read(ptr.wrapping_add(1) as u16);
                 (hi as u16) << 8 | (lo as u16)
             }
             //dereferences zero page pointer, then adds Y to the resulting address
             AddressingMode::Indirect_Y => {
-                let ptr = self.mem_read(self.program_counter);
+                let ptr = self.mem_read(addr);
 
                 let lo = self.mem_read(ptr as u16);
                 let hi = self.mem_read(ptr.wrapping_add(1) as u16);
@@ -234,28 +273,51 @@ impl CPU {
                 deref_base.wrapping_add(self.register_y as u16)
             }
             AddressingMode::NoneAddressing => {
-                panic!("mode {:?}is not supported", mode);
+                panic!("mode {:?} is not supported", mode);
             }
         }
     }
 
+    fn flag(&self, flag: u8) -> bool {
+        self.status & flag != 0
+    }
+
+    fn set_flag(&mut self, flag: u8, value: bool) {
+        if value {
+            self.status |= flag;
+        } else {
+            self.status &= !flag;
+        }
+    }
+
     fn update_zero_and_negative_flags(&mut self, register: u8) {
-        //set 0 flag if param == 0
-        if register == 0 {
-            self.status = self.status | ZERO_FLAG;
-        }
-        //unset it if not
-        else {
-            self.status = self.status & 0b1111_1101;
-        }
-        //set negative flag if 7th bit is set in reg_a
-        if register & NEGATIVE_FLAG != 0 {
-            self.status = self.status | NEGATIVE_FLAG;
-        }
-        //unset it if not
-        else {
-            self.status = self.status & 0b0111_1111;
-        }
+        //set 0 flag if param == 0, unset it if not
+        self.set_flag(ZERO_FLAG, register == 0);
+        //set negative flag if 7th bit is set, unset it if not
+        self.set_flag(NEGATIVE_FLAG, register & NEGATIVE_FLAG != 0);
+    }
+
+    //push writes then decrements, pop increments then reads
+    fn stack_push(&mut self, data: u8) {
+        self.mem_write(STACK + self.stack_pointer as u16, data);
+        self.stack_pointer = self.stack_pointer.wrapping_sub(1);
+    }
+
+    fn stack_pop(&mut self) -> u8 {
+        self.stack_pointer = self.stack_pointer.wrapping_add(1);
+        self.mem_read(STACK + self.stack_pointer as u16)
+    }
+
+    //high byte first, so the low byte ends up at the lower address
+    fn stack_push_u16(&mut self, data: u16) {
+        self.stack_push((data >> 8) as u8);
+        self.stack_push((data & 0xFF) as u8);
+    }
+
+    fn stack_pop_u16(&mut self) -> u16 {
+        let lo = self.stack_pop() as u16;
+        let hi = self.stack_pop() as u16;
+        (hi << 8) | lo
     }
 }
 
@@ -274,7 +336,7 @@ mod test {
         assert!(cpu.status & ZERO_FLAG == 0b00);
         assert!(cpu.status & NEGATIVE_FLAG == 0);
     }
-    
+
     #[test]
     fn test_0xa9_lda_zero_flag() {
         let mut cpu = CPU::new();
@@ -307,7 +369,25 @@ mod test {
         let mut cpu = CPU::new();
         let instruction_set = vec![0xa9, 0xc0, 0xaa, 0xe8, 0x00];
         cpu.load_and_read(instruction_set);
-        
+
         assert_eq!(cpu.register_x, 0xc1)
+    }
+
+    #[test]
+    fn test_lda_from_memory_zero_page() {
+        let mut cpu = CPU::new();
+        cpu.mem_write(0x10, 0x55);
+        cpu.load_and_read(vec![0xa5, 0x10, 0x00]);
+        assert_eq!(cpu.register_a, 0x55);
+    }
+
+    #[test]
+    fn test_callback_runs_before_each_instruction() {
+        let mut cpu = CPU::new();
+        cpu.load(vec![0xa9, 0x01, 0xaa, 0xe8, 0x00]);
+        cpu.reset();
+        let mut seen_pcs = Vec::new();
+        cpu.run_with_callback(|cpu| seen_pcs.push(cpu.program_counter));
+        assert_eq!(seen_pcs, vec![0x8000, 0x8002, 0x8003, 0x8004]);
     }
 }
