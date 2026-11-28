@@ -169,9 +169,20 @@ impl CPU {
 
             //========================= STORES & LOADS ===================================
             0xa9 | 0xa5 | 0xb5 | 0xad | 0xbd | 0xb9 | 0xa1 | 0xb1 => self.lda(mode),
+            0xa2 | 0xa6 | 0xb6 | 0xae | 0xbe => self.ldx(mode),
+            0xa0 | 0xa4 | 0xb4 | 0xac | 0xbc => self.ldy(mode),
+
+            0x85 | 0x95 | 0x8d | 0x9d | 0x99 | 0x81 | 0x91 => self.sta(mode),
+            0x86 | 0x96 | 0x8e => self.stx(mode),
+            0x84 | 0x94 | 0x8c => self.sty(mode),
 
             //========================= TRANSFERS ===================================
             0xaa => self.tax(),
+            0xa8 => self.tay(),
+            0xba => self.tsx(),
+            0x8a => self.txa(),
+            0x9a => self.stack_pointer = self.register_x, //TXS, the only transfer that doesn't touch flags
+            0x98 => self.tya(),
 
             //in the table but not handled above
             _ => todo!("opcode {:#04x} ({}) is not implemented", code, opcode.mnemonic),
@@ -198,11 +209,58 @@ impl CPU {
         self.update_zero_and_negative_flags(self.register_a);
     }
 
+    fn ldx(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        self.register_x = self.mem_read(addr);
+        self.update_zero_and_negative_flags(self.register_x);
+    }
+
+    fn ldy(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        self.register_y = self.mem_read(addr);
+        self.update_zero_and_negative_flags(self.register_y);
+    }
+
+    fn sta(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        self.mem_write(addr, self.register_a);
+    }
+
+    fn stx(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        self.mem_write(addr, self.register_x);
+    }
+
+    fn sty(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        self.mem_write(addr, self.register_y);
+    }
+
     //---------------- transfers ----------------
 
     fn tax(&mut self) {
         self.register_x = self.register_a;
         self.update_zero_and_negative_flags(self.register_x);
+    }
+
+    fn tay(&mut self) {
+        self.register_y = self.register_a;
+        self.update_zero_and_negative_flags(self.register_y);
+    }
+
+    fn tsx(&mut self) {
+        self.register_x = self.stack_pointer;
+        self.update_zero_and_negative_flags(self.register_x);
+    }
+
+    fn txa(&mut self) {
+        self.register_a = self.register_x;
+        self.update_zero_and_negative_flags(self.register_a);
+    }
+
+    fn tya(&mut self) {
+        self.register_a = self.register_y;
+        self.update_zero_and_negative_flags(self.register_a);
     }
 
     //---------------- arithmetic ----------------
@@ -379,6 +437,34 @@ mod test {
         cpu.mem_write(0x10, 0x55);
         cpu.load_and_read(vec![0xa5, 0x10, 0x00]);
         assert_eq!(cpu.register_a, 0x55);
+    }
+
+    #[test]
+    fn test_ldx_ldy_stx_sty() {
+        let mut cpu = CPU::new();
+        //LDX #$12, LDY #$34, STX $20, STY $21
+        cpu.load_and_read(vec![0xa2, 0x12, 0xa0, 0x34, 0x86, 0x20, 0x84, 0x21, 0x00]);
+        assert_eq!(cpu.mem_read(0x20), 0x12);
+        assert_eq!(cpu.mem_read(0x21), 0x34);
+    }
+
+    #[test]
+    fn test_sta_absolute_x() {
+        let mut cpu = CPU::new();
+        //LDX #$05, LDA #$AB, STA $0300,X
+        cpu.load_and_read(vec![0xa2, 0x05, 0xa9, 0xab, 0x9d, 0x00, 0x03, 0x00]);
+        assert_eq!(cpu.mem_read(0x0305), 0xab);
+    }
+
+    #[test]
+    fn test_indirect_y() {
+        let mut cpu = CPU::new();
+        //pointer at $10 -> $0400, plus Y = 3 -> $0403
+        cpu.mem_write_u16(0x10, 0x0400);
+        cpu.mem_write(0x0403, 0x77);
+        //LDY #$03, LDA ($10),Y
+        cpu.load_and_read(vec![0xa0, 0x03, 0xb1, 0x10, 0x00]);
+        assert_eq!(cpu.register_a, 0x77);
     }
 
     #[test]
