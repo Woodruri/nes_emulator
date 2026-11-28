@@ -181,6 +181,16 @@ impl CPU {
             0x49 | 0x45 | 0x55 | 0x4d | 0x5d | 0x59 | 0x41 | 0x51 => self.eor(mode),
             0x09 | 0x05 | 0x15 | 0x0d | 0x1d | 0x19 | 0x01 | 0x11 => self.ora(mode),
 
+            //========================= SHIFTS ===================================
+            0x0a => self.asl_accumulator(),
+            0x06 | 0x16 | 0x0e | 0x1e => self.asl(mode),
+            0x4a => self.lsr_accumulator(),
+            0x46 | 0x56 | 0x4e | 0x5e => self.lsr(mode),
+            0x2a => self.rol_accumulator(),
+            0x26 | 0x36 | 0x2e | 0x3e => self.rol(mode),
+            0x6a => self.ror_accumulator(),
+            0x66 | 0x76 | 0x6e | 0x7e => self.ror(mode),
+
             //========================= COMPARES ===================================
             0xc9 | 0xc5 | 0xd5 | 0xcd | 0xdd | 0xd9 | 0xc1 | 0xd1 => self.compare(mode, self.register_a),
             0xe0 | 0xe4 | 0xec => self.compare(mode, self.register_x),
@@ -398,6 +408,81 @@ impl CPU {
         let data = self.mem_read(addr);
         self.set_flag(CARRY_FLAG, register >= data);
         self.update_zero_and_negative_flags(register.wrapping_sub(data));
+    }
+
+    //---------------- shifts ----------------
+    //each shift has an accumulator version and a memory version.
+    //the carry flag receives the bit that falls off the end
+
+    fn asl_value(&mut self, data: u8) -> u8 {
+        self.set_flag(CARRY_FLAG, data & 0b1000_0000 != 0);
+        let result = data << 1;
+        self.update_zero_and_negative_flags(result);
+        result
+    }
+
+    fn lsr_value(&mut self, data: u8) -> u8 {
+        self.set_flag(CARRY_FLAG, data & 1 != 0);
+        let result = data >> 1;
+        self.update_zero_and_negative_flags(result);
+        result
+    }
+
+    //rotates are shifts where the old carry fills the empty bit
+    fn rol_value(&mut self, data: u8) -> u8 {
+        let carry_in = self.flag(CARRY_FLAG) as u8;
+        self.set_flag(CARRY_FLAG, data & 0b1000_0000 != 0);
+        let result = (data << 1) | carry_in;
+        self.update_zero_and_negative_flags(result);
+        result
+    }
+
+    fn ror_value(&mut self, data: u8) -> u8 {
+        let carry_in = self.flag(CARRY_FLAG) as u8;
+        self.set_flag(CARRY_FLAG, data & 1 != 0);
+        let result = (data >> 1) | (carry_in << 7);
+        self.update_zero_and_negative_flags(result);
+        result
+    }
+
+    fn asl_accumulator(&mut self) {
+        self.register_a = self.asl_value(self.register_a);
+    }
+
+    fn lsr_accumulator(&mut self) {
+        self.register_a = self.lsr_value(self.register_a);
+    }
+
+    fn rol_accumulator(&mut self) {
+        self.register_a = self.rol_value(self.register_a);
+    }
+
+    fn ror_accumulator(&mut self) {
+        self.register_a = self.ror_value(self.register_a);
+    }
+
+    fn asl(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        let result = self.asl_value(self.mem_read(addr));
+        self.mem_write(addr, result);
+    }
+
+    fn lsr(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        let result = self.lsr_value(self.mem_read(addr));
+        self.mem_write(addr, result);
+    }
+
+    fn rol(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        let result = self.rol_value(self.mem_read(addr));
+        self.mem_write(addr, result);
+    }
+
+    fn ror(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        let result = self.ror_value(self.mem_read(addr));
+        self.mem_write(addr, result);
     }
 
     //---------------- stack ops ----------------
@@ -673,6 +758,28 @@ mod test {
         assert!(pushed & BREAK_COMMAND != 0);
         assert!(pushed & CARRY_FLAG != 0);
         assert!(cpu.status & BREAK_COMMAND == 0);
+    }
+
+    #[test]
+    fn test_shifts_and_rotates() {
+        let mut cpu = CPU::new();
+        //LDA #$81, ASL A -> 0x02, carry set
+        cpu.load_and_read(vec![0xa9, 0x81, 0x0a, 0x00]);
+        assert_eq!(cpu.register_a, 0x02);
+        assert!(cpu.status & CARRY_FLAG != 0);
+
+        let mut cpu = CPU::new();
+        //SEC, LDA #$01, ROR A -> 0x80 (old carry into bit 7), carry set (bit 0 fell out)
+        cpu.load_and_read(vec![0x38, 0xa9, 0x01, 0x6a, 0x00]);
+        assert_eq!(cpu.register_a, 0x80);
+        assert!(cpu.status & CARRY_FLAG != 0);
+
+        let mut cpu = CPU::new();
+        //memory version: LSR $10 with $10 = 0x03 -> 0x01, carry set
+        cpu.mem_write(0x10, 0x03);
+        cpu.load_and_read(vec![0x46, 0x10, 0x00]);
+        assert_eq!(cpu.mem_read(0x10), 0x01);
+        assert!(cpu.status & CARRY_FLAG != 0);
     }
 
     #[test]
