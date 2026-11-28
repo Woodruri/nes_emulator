@@ -29,6 +29,9 @@ const PROGRAM_COUNTER_READ_LOCATION:u16 = 0xFFFC;
 const STACK:u16 = 0x0100;
 const STACK_RESET:u8 = 0xFD;
 
+//the reset sequence itself takes 7 cycles before the first instruction runs
+const RESET_CYCLES:u64 = 7;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[allow(non_camel_case_types)]
 pub enum AddressingMode {
@@ -51,6 +54,8 @@ pub struct CPU {
     pub status: u8,
     pub program_counter: u16,
     pub stack_pointer: u8,
+    //total CPU cycles since power-on. the PPU runs 3 dots for each of these
+    pub cycles: u64,
     memory: [u8; 0x10000],
 }
 
@@ -94,6 +99,7 @@ impl CPU {
             status: INTERRUPT_DISABLE | UNUSED_FLAG,
             program_counter: 0,
             stack_pointer: STACK_RESET,
+            cycles: RESET_CYCLES,
             memory: [0 ; 0x10000],
         }
     }
@@ -108,6 +114,7 @@ impl CPU {
         self.register_x = 0;
         self.register_y = 0;
         self.stack_pointer = STACK_RESET;
+        self.cycles = RESET_CYCLES;
         //power-up state: interrupts disabled, unused bit set
         self.status = INTERRUPT_DISABLE | UNUSED_FLAG;
 
@@ -143,7 +150,7 @@ impl CPU {
         }
     }
 
-    //executes a single instruction.
+    //executes a single instruction and adds its cost to the cycle counter.
     //returns false if it was BRK, which stops the emulator for now
     pub fn step(&mut self) -> bool {
         let code = self.mem_read(self.program_counter);
@@ -152,6 +159,13 @@ impl CPU {
         });
         self.program_counter = self.program_counter.wrapping_add(1);
         let mode = &opcode.mode;
+
+        //base cost, plus one for read instructions whose indexed address crosses a page.
+        //taken branches add their own extra cycles in branch()
+        self.cycles += opcode.cycles as u64;
+        if opcode.page_cross_penalty && self.page_crossed(mode) {
+            self.cycles += 1;
+        }
 
         //PC now points at the first operand byte (if any).
         //instructions that set the PC themselves return early to skip the
@@ -552,6 +566,13 @@ impl CPU {
         let offset = self.mem_read(self.program_counter) as i8;
         let next_instruction = self.program_counter.wrapping_add(1);
         let target = next_instruction.wrapping_add(offset as u16);
+
+        //a taken branch costs 1 extra cycle, 2 if the target is on a different page
+        self.cycles += 1;
+        if next_instruction & 0xFF00 != target & 0xFF00 {
+            self.cycles += 1;
+        }
+
         self.program_counter = target;
         true
     }
@@ -738,6 +759,24 @@ impl CPU {
                 panic!("mode {:?} is not supported", mode);
             }
         }
+    }
+
+    //true if indexing moves the address onto a different page than the base address.
+    //only the indexed modes can do that. PC must point at the operand bytes
+    fn page_crossed(&self, mode: &AddressingMode) -> bool {
+        let operand = self.program_counter;
+        let (base, index) = match mode {
+            AddressingMode::Absolute_X => (self.mem_read_u16(operand), self.register_x),
+            AddressingMode::Absolute_Y => (self.mem_read_u16(operand), self.register_y),
+            AddressingMode::Indirect_Y => {
+                let ptr = self.mem_read(operand);
+                let lo = self.mem_read(ptr as u16) as u16;
+                let hi = self.mem_read(ptr.wrapping_add(1) as u16) as u16;
+                ((hi << 8) | lo, self.register_y)
+            }
+            _ => return false,
+        };
+        base & 0xFF00 != base.wrapping_add(index as u16) & 0xFF00
     }
 
     fn flag(&self, flag: u8) -> bool {

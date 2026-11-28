@@ -1,12 +1,18 @@
 /*
 Produces one line of CPU state in the same format as nestest.log, e.g.
-C000  4C F5 C5  JMP $C5F5                       A:00 X:00 Y:00 P:24 SP:FD
+C000  4C F5 C5  JMP $C5F5                       A:00 X:00 Y:00 P:24 SP:FD PPU:  0, 21 CYC:7
 Call it before each instruction runs.
-The PPU/CYC columns of nestest.log are not produced since timing isn't emulated yet.
+CYC is the CPU cycle count. There is no PPU yet, but its position is fully determined by the
+CPU clock (3 dots per cycle, 341 dots per scanline, 262 scanlines per frame), so the PPU
+column is derived from the cycle count.
 */
 
 use crate::cpu::{AddressingMode, Mem, CPU};
 use crate::opcodes;
+
+const PPU_DOTS_PER_CPU_CYCLE: u64 = 3;
+const DOTS_PER_SCANLINE: u64 = 341;
+const SCANLINES_PER_FRAME: u64 = 262;
 
 pub fn trace(cpu: &CPU) -> String {
     let pc = cpu.program_counter;
@@ -121,14 +127,21 @@ pub fn trace(cpu: &CPU) -> String {
     //mnemonic is right aligned in 4 chars so unofficial ops can be shown as "*NOP"
     let asm = format!("{:04X}  {:8} {:>4} {}", pc, hex_str, opcode.mnemonic, operand);
 
+    let dots = cpu.cycles * PPU_DOTS_PER_CPU_CYCLE;
+    let scanline = (dots / DOTS_PER_SCANLINE) % SCANLINES_PER_FRAME;
+    let dot = dots % DOTS_PER_SCANLINE;
+
     format!(
-        "{:47} A:{:02X} X:{:02X} Y:{:02X} P:{:02X} SP:{:02X}",
+        "{:47} A:{:02X} X:{:02X} Y:{:02X} P:{:02X} SP:{:02X} PPU:{:3},{:3} CYC:{}",
         asm.trim_end(),
         cpu.register_a,
         cpu.register_x,
         cpu.register_y,
         cpu.status,
         cpu.stack_pointer,
+        scanline,
+        dot,
+        cpu.cycles,
     )
 }
 
@@ -147,24 +160,26 @@ mod test {
 
     #[test]
     fn test_format_matches_nestest_log() {
-        //first three lines of nestest.log (minus the PPU/CYC columns)
+        //first three lines of nestest.log
         let cpu = cpu_at(0xC000, &[0x4c, 0xf5, 0xc5]);
         assert_eq!(
             trace(&cpu),
-            "C000  4C F5 C5  JMP $C5F5                       A:00 X:00 Y:00 P:24 SP:FD"
+            "C000  4C F5 C5  JMP $C5F5                       A:00 X:00 Y:00 P:24 SP:FD PPU:  0, 21 CYC:7"
         );
 
-        let cpu = cpu_at(0xC5F5, &[0xa2, 0x00]);
+        let mut cpu = cpu_at(0xC5F5, &[0xa2, 0x00]);
+        cpu.cycles = 10;
         assert_eq!(
             trace(&cpu),
-            "C5F5  A2 00     LDX #$00                        A:00 X:00 Y:00 P:24 SP:FD"
+            "C5F5  A2 00     LDX #$00                        A:00 X:00 Y:00 P:24 SP:FD PPU:  0, 30 CYC:10"
         );
 
         let mut cpu = cpu_at(0xC5F7, &[0x86, 0x00]);
         cpu.status = 0x26;
+        cpu.cycles = 12;
         assert_eq!(
             trace(&cpu),
-            "C5F7  86 00     STX $00 = 00                    A:00 X:00 Y:00 P:26 SP:FD"
+            "C5F7  86 00     STX $00 = 00                    A:00 X:00 Y:00 P:26 SP:FD PPU:  0, 36 CYC:12"
         );
     }
 
@@ -175,7 +190,7 @@ mod test {
         cpu.mem_write(0x0305, 0x42);
         assert_eq!(
             trace(&cpu),
-            "8000  9D 00 03  STA $0300,X @ 0305 = 42         A:00 X:05 Y:00 P:24 SP:FD"
+            "8000  9D 00 03  STA $0300,X @ 0305 = 42         A:00 X:05 Y:00 P:24 SP:FD PPU:  0, 21 CYC:7"
         );
 
         let mut cpu = cpu_at(0x8000, &[0xb1, 0x10]);
@@ -184,7 +199,7 @@ mod test {
         cpu.mem_write(0x0403, 0x77);
         assert_eq!(
             trace(&cpu),
-            "8000  B1 10     LDA ($10),Y = 0400 @ 0403 = 77  A:00 X:00 Y:03 P:24 SP:FD"
+            "8000  B1 10     LDA ($10),Y = 0400 @ 0403 = 77  A:00 X:00 Y:03 P:24 SP:FD PPU:  0, 21 CYC:7"
         );
     }
 
@@ -194,7 +209,7 @@ mod test {
         let cpu = cpu_at(0x8004, &[0xd0, 0xfc]);
         assert_eq!(
             trace(&cpu),
-            "8004  D0 FC     BNE $8002                       A:00 X:00 Y:00 P:24 SP:FD"
+            "8004  D0 FC     BNE $8002                       A:00 X:00 Y:00 P:24 SP:FD PPU:  0, 21 CYC:7"
         );
     }
 }
