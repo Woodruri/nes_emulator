@@ -181,6 +181,42 @@ impl CPU {
             0x49 | 0x45 | 0x55 | 0x4d | 0x5d | 0x59 | 0x41 | 0x51 => self.eor(mode),
             0x09 | 0x05 | 0x15 | 0x0d | 0x1d | 0x19 | 0x01 | 0x11 => self.ora(mode),
 
+            //========================= BRANCH ===================================
+            0x90 => if self.branch(!self.flag(CARRY_FLAG)) { return true },     //BCC
+            0xb0 => if self.branch(self.flag(CARRY_FLAG)) { return true },      //BCS
+            0xf0 => if self.branch(self.flag(ZERO_FLAG)) { return true },       //BEQ
+            0xd0 => if self.branch(!self.flag(ZERO_FLAG)) { return true },      //BNE
+            0x30 => if self.branch(self.flag(NEGATIVE_FLAG)) { return true },   //BMI
+            0x10 => if self.branch(!self.flag(NEGATIVE_FLAG)) { return true },  //BPL
+            0x70 => if self.branch(self.flag(OVERFLOW_FLAG)) { return true },   //BVS
+            0x50 => if self.branch(!self.flag(OVERFLOW_FLAG)) { return true },  //BVC
+
+            //JMP absolute
+            0x4c => {
+                self.program_counter = self.mem_read_u16(self.program_counter);
+                return true;
+            }
+            //JMP indirect
+            0x6c => {
+                self.jmp_indirect();
+                return true;
+            }
+            //JSR
+            0x20 => {
+                self.jsr();
+                return true;
+            }
+            //RTS
+            0x60 => {
+                self.rts();
+                return true;
+            }
+            //RTI
+            0x40 => {
+                self.rti();
+                return true;
+            }
+
             //========================= SHIFTS ===================================
             0x0a => self.asl_accumulator(),
             0x06 | 0x16 | 0x0e | 0x1e => self.asl(mode),
@@ -485,6 +521,51 @@ impl CPU {
         self.mem_write(addr, result);
     }
 
+    //---------------- jumps & branches ----------------
+
+    //operand is a signed offset from the address of the next instruction.
+    //returns true if the branch was taken (PC already updated)
+    fn branch(&mut self, condition: bool) -> bool {
+        if !condition {
+            return false;
+        }
+        let offset = self.mem_read(self.program_counter) as i8;
+        let next_instruction = self.program_counter.wrapping_add(1);
+        let target = next_instruction.wrapping_add(offset as u16);
+        self.program_counter = target;
+        true
+    }
+
+    //hardware bug: if the pointer is at $xxFF, the high byte is read from $xx00
+    //instead of crossing into the next page
+    fn jmp_indirect(&mut self) {
+        let ptr = self.mem_read_u16(self.program_counter);
+        let target = if ptr & 0x00FF == 0x00FF {
+            let lo = self.mem_read(ptr) as u16;
+            let hi = self.mem_read(ptr & 0xFF00) as u16;
+            (hi << 8) | lo
+        } else {
+            self.mem_read_u16(ptr)
+        };
+        self.program_counter = target;
+    }
+
+    //pushes the address of the last byte of the JSR instruction, RTS adds the 1 back
+    fn jsr(&mut self) {
+        let return_addr = self.program_counter.wrapping_add(1);
+        self.stack_push_u16(return_addr);
+        self.program_counter = self.mem_read_u16(self.program_counter);
+    }
+
+    fn rts(&mut self) {
+        self.program_counter = self.stack_pop_u16().wrapping_add(1);
+    }
+
+    fn rti(&mut self) {
+        self.plp();
+        self.program_counter = self.stack_pop_u16();
+    }
+
     //---------------- stack ops ----------------
 
     fn pla(&mut self) {
@@ -663,6 +744,16 @@ mod test {
         assert_eq!(cpu.register_x, 0xc1)
     }
 
+    //runs every opcode in the table once with zeroed operands.
+    //catches any opcode that is in the table but missing from the match in run()
+    #[test]
+    fn test_every_opcode_is_handled() {
+        for op in opcodes::CPU_OP_CODES.iter() {
+            let mut cpu = CPU::new();
+            cpu.load_and_read(vec![op.code, 0x00, 0x00, 0x00]);
+        }
+    }
+
     #[test]
     fn test_lda_from_memory_zero_page() {
         let mut cpu = CPU::new();
@@ -738,6 +829,46 @@ mod test {
         cpu.load_and_read(vec![0xa9, 0x20, 0xc9, 0x20, 0x00]);
         assert!(cpu.status & ZERO_FLAG != 0);
         assert!(cpu.status & CARRY_FLAG != 0);
+    }
+
+    #[test]
+    fn test_branch_loop() {
+        let mut cpu = CPU::new();
+        //LDX #$05, loop: INY, DEX, BNE loop (-4)
+        cpu.load_and_read(vec![0xa2, 0x05, 0xc8, 0xca, 0xd0, 0xfc, 0x00]);
+        assert_eq!(cpu.register_x, 0);
+        assert_eq!(cpu.register_y, 5);
+    }
+
+    #[test]
+    fn test_jmp_absolute() {
+        let mut cpu = CPU::new();
+        //JMP $8005, LDA #$01 (skipped), LDA #$02 at $8005
+        cpu.load_and_read(vec![0x4c, 0x05, 0x80, 0xa9, 0x01, 0xa9, 0x02, 0x00]);
+        assert_eq!(cpu.register_a, 0x02);
+    }
+
+    #[test]
+    fn test_jmp_indirect_page_bug() {
+        let mut cpu = CPU::new();
+        //pointer at $02FF. low byte from $02FF, high byte from $0200 (not $0300)
+        cpu.mem_write(0x02ff, 0x00);
+        cpu.mem_write(0x0200, 0x90);
+        cpu.mem_write(0x0300, 0x12); //would be used if the bug weren't emulated
+        cpu.mem_write(0x9000, 0xa9); //LDA #$42 at $9000
+        cpu.mem_write(0x9001, 0x42);
+        cpu.load_and_read(vec![0x6c, 0xff, 0x02]);
+        assert_eq!(cpu.register_a, 0x42);
+    }
+
+    #[test]
+    fn test_jsr_rts() {
+        let mut cpu = CPU::new();
+        //$8000 JSR $8006, $8003 LDX #$09, $8005 BRK, $8006 LDA #$07, $8008 RTS
+        cpu.load_and_read(vec![0x20, 0x06, 0x80, 0xa2, 0x09, 0x00, 0xa9, 0x07, 0x60]);
+        assert_eq!(cpu.register_a, 0x07);
+        assert_eq!(cpu.register_x, 0x09);
+        assert_eq!(cpu.stack_pointer, STACK_RESET); //stack balanced again
     }
 
     #[test]
