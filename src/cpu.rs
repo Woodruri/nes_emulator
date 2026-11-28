@@ -28,6 +28,9 @@ const PROGRAM_COUNTER_READ_LOCATION:u16 = 0xFFFC;
 //the stack lives in page 1 (0x0100 - 0x01FF) and grows downward
 const STACK:u16 = 0x0100;
 const STACK_RESET:u8 = 0xFD;
+//APU and controller registers. not RAM, see mem_read/mem_write
+const APU_IO_START:u16 = 0x4000;
+const APU_IO_END:u16 = 0x4017;
 
 //the reset sequence itself takes 7 cycles before the first instruction runs
 const RESET_CYCLES:u64 = 7;
@@ -82,11 +85,20 @@ pub trait Mem {
 impl Mem for CPU {
 
     fn mem_read(&self, addr: u16) -> u8 {
-        self.memory[addr as usize]
+        match addr {
+            //stub: there is no APU or controller yet, so nothing drives these registers.
+            //reads give $FF, which is also what the reference nestest.log shows for them
+            APU_IO_START..=APU_IO_END => 0xFF,
+            _ => self.memory[addr as usize],
+        }
     }
 
     fn mem_write(&mut self, addr: u16, data: u8) {
-        self.memory[addr as usize] = data;
+        match addr {
+            //stub: writes to the APU/controller registers are dropped, they aren't RAM
+            APU_IO_START..=APU_IO_END => {}
+            _ => self.memory[addr as usize] = data,
+        }
     }
 }
 
