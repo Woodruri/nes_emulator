@@ -176,6 +176,21 @@ impl CPU {
             0x86 | 0x96 | 0x8e => self.stx(mode),
             0x84 | 0x94 | 0x8c => self.sty(mode),
 
+            //========================= FLAGS ===================================
+            0x18 => self.set_flag(CARRY_FLAG, false),        //CLC
+            0xd8 => self.set_flag(DECIMAL_MODE, false),      //CLD
+            0x58 => self.set_flag(INTERRUPT_DISABLE, false), //CLI
+            0xb8 => self.set_flag(OVERFLOW_FLAG, false),     //CLV
+            0x38 => self.set_flag(CARRY_FLAG, true),         //SEC
+            0xf8 => self.set_flag(DECIMAL_MODE, true),       //SED
+            0x78 => self.set_flag(INTERRUPT_DISABLE, true),  //SEI
+
+            //========================= STACK ===================================
+            0x48 => self.stack_push(self.register_a), //PHA
+            0x08 => self.php(),
+            0x68 => self.pla(),
+            0x28 => self.plp(),
+
             //========================= TRANSFERS ===================================
             0xaa => self.tax(),
             0xa8 => self.tay(),
@@ -268,6 +283,23 @@ impl CPU {
     fn inx(&mut self) {
         self.register_x = self.register_x.wrapping_add(1);
         self.update_zero_and_negative_flags(self.register_x);
+    }
+
+    //---------------- stack ops ----------------
+
+    fn pla(&mut self) {
+        self.register_a = self.stack_pop();
+        self.update_zero_and_negative_flags(self.register_a);
+    }
+
+    //the pushed copy always has the break and unused bits set
+    fn php(&mut self) {
+        self.stack_push(self.status | BREAK_COMMAND | UNUSED_FLAG);
+    }
+
+    //break bit is ignored when pulled, unused bit always reads 1
+    fn plp(&mut self) {
+        self.status = (self.stack_pop() & !BREAK_COMMAND) | UNUSED_FLAG;
     }
 
 
@@ -465,6 +497,26 @@ mod test {
         //LDY #$03, LDA ($10),Y
         cpu.load_and_read(vec![0xa0, 0x03, 0xb1, 0x10, 0x00]);
         assert_eq!(cpu.register_a, 0x77);
+    }
+
+    #[test]
+    fn test_pha_pla() {
+        let mut cpu = CPU::new();
+        //LDA #$33, PHA, LDA #$00, PLA
+        cpu.load_and_read(vec![0xa9, 0x33, 0x48, 0xa9, 0x00, 0x68, 0x00]);
+        assert_eq!(cpu.register_a, 0x33);
+        assert_eq!(cpu.stack_pointer, STACK_RESET);
+    }
+
+    #[test]
+    fn test_php_sets_break_bit_on_stack_only() {
+        let mut cpu = CPU::new();
+        //SEC, PHP
+        cpu.load_and_read(vec![0x38, 0x08, 0x00]);
+        let pushed = cpu.mem_read(STACK + STACK_RESET as u16);
+        assert!(pushed & BREAK_COMMAND != 0);
+        assert!(pushed & CARRY_FLAG != 0);
+        assert!(cpu.status & BREAK_COMMAND == 0);
     }
 
     #[test]
