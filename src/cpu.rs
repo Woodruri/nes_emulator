@@ -176,6 +176,16 @@ impl CPU {
             0xe8 => self.inx(),
             0xc8 => self.iny(),
 
+            //========================= LOGICAL ARITHMETIC ===================================
+            0x29 | 0x25 | 0x35 | 0x2d | 0x3d | 0x39 | 0x21 | 0x31 => self.and(mode),
+            0x49 | 0x45 | 0x55 | 0x4d | 0x5d | 0x59 | 0x41 | 0x51 => self.eor(mode),
+            0x09 | 0x05 | 0x15 | 0x0d | 0x1d | 0x19 | 0x01 | 0x11 => self.ora(mode),
+
+            //========================= COMPARES ===================================
+            0xc9 | 0xc5 | 0xd5 | 0xcd | 0xdd | 0xd9 | 0xc1 | 0xd1 => self.compare(mode, self.register_a),
+            0xe0 | 0xe4 | 0xec => self.compare(mode, self.register_x),
+            0xc0 | 0xc4 | 0xcc => self.compare(mode, self.register_y),
+
             //========================= STORES & LOADS ===================================
             0xa9 | 0xa5 | 0xb5 | 0xad | 0xbd | 0xb9 | 0xa1 | 0xb1 => self.lda(mode),
             0xa2 | 0xa6 | 0xb6 | 0xae | 0xbe => self.ldx(mode),
@@ -186,6 +196,8 @@ impl CPU {
             0x84 | 0x94 | 0x8c => self.sty(mode),
 
             //========================= FLAGS ===================================
+            0x24 | 0x2c => self.bit(mode),
+
             0x18 => self.set_flag(CARRY_FLAG, false),        //CLC
             0xd8 => self.set_flag(DECIMAL_MODE, false),      //CLD
             0x58 => self.set_flag(INTERRUPT_DISABLE, false), //CLI
@@ -349,6 +361,43 @@ impl CPU {
     fn dey(&mut self) {
         self.register_y = self.register_y.wrapping_sub(1);
         self.update_zero_and_negative_flags(self.register_y);
+    }
+
+    //---------------- logic ----------------
+
+    fn and(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        self.register_a &= self.mem_read(addr);
+        self.update_zero_and_negative_flags(self.register_a);
+    }
+
+    fn eor(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        self.register_a ^= self.mem_read(addr);
+        self.update_zero_and_negative_flags(self.register_a);
+    }
+
+    fn ora(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        self.register_a |= self.mem_read(addr);
+        self.update_zero_and_negative_flags(self.register_a);
+    }
+
+    //Z from A & M, but N and V are copied straight from bits 7 and 6 of M
+    fn bit(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        let data = self.mem_read(addr);
+        self.set_flag(ZERO_FLAG, self.register_a & data == 0);
+        self.set_flag(NEGATIVE_FLAG, data & 0b1000_0000 != 0);
+        self.set_flag(OVERFLOW_FLAG, data & 0b0100_0000 != 0);
+    }
+
+    //CMP/CPX/CPY: carry = register >= value, Z and N come from register - value
+    fn compare(&mut self, mode: &AddressingMode, register: u8) {
+        let addr = self.get_operand_address(mode);
+        let data = self.mem_read(addr);
+        self.set_flag(CARRY_FLAG, register >= data);
+        self.update_zero_and_negative_flags(register.wrapping_sub(data));
     }
 
     //---------------- stack ops ----------------
@@ -598,6 +647,15 @@ mod test {
     }
 
     #[test]
+    fn test_compare_sets_carry_and_zero() {
+        let mut cpu = CPU::new();
+        //LDA #$20, CMP #$20
+        cpu.load_and_read(vec![0xa9, 0x20, 0xc9, 0x20, 0x00]);
+        assert!(cpu.status & ZERO_FLAG != 0);
+        assert!(cpu.status & CARRY_FLAG != 0);
+    }
+
+    #[test]
     fn test_pha_pla() {
         let mut cpu = CPU::new();
         //LDA #$33, PHA, LDA #$00, PLA
@@ -615,6 +673,17 @@ mod test {
         assert!(pushed & BREAK_COMMAND != 0);
         assert!(pushed & CARRY_FLAG != 0);
         assert!(cpu.status & BREAK_COMMAND == 0);
+    }
+
+    #[test]
+    fn test_bit() {
+        let mut cpu = CPU::new();
+        //$10 = 0xC0, LDA #$01, BIT $10 -> Z set (0x01 & 0xC0 == 0), N and V copied from memory
+        cpu.mem_write(0x10, 0xc0);
+        cpu.load_and_read(vec![0xa9, 0x01, 0x24, 0x10, 0x00]);
+        assert!(cpu.status & ZERO_FLAG != 0);
+        assert!(cpu.status & NEGATIVE_FLAG != 0);
+        assert!(cpu.status & OVERFLOW_FLAG != 0);
     }
 
     #[test]
