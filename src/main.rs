@@ -1,4 +1,5 @@
 pub mod cpu;
+pub mod nestest;
 pub mod opcodes;
 pub mod trace;
 
